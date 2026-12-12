@@ -15,7 +15,8 @@
 1. vLLM 공식 이미지가 들어간 템플릿으로 L4 1장 Pod 생성. 디스크 40GB 이상.
 2. 접속 후:
    ```bash
-   git clone <이 저장소> && cd vllm-serving-lab
+   # 비공개 저장소라 인증이 필요: GitHub 개인 토큰(읽기 전용, 이 저장소만)으로
+   git clone https://github.com/hskim-solv/vllm-serving-lab && cd vllm-serving-lab
    pip install -U vllm   # 이미지에 있으면 생략
    bash bench/run_sweep.sh
    ```
