@@ -49,6 +49,27 @@
 prefix caching on/off(같은 시스템 프롬프트 1,000토큰 공유), chunked prefill on/off.
 동시성 16 고정, TTFT p50·p99만.
 
+## 표5 — GPU 1장 vs 2장(TP=2) · long-context (12/18–12/22 여유 있을 때)
+`bash bench/run_tp2.sh` 한 번. GPU 2장 인스턴스가 필요하다(1장이면 `TP_LIST=1`로 long-context·chunked prefill만).
+
+| 축 | 값 | 보려는 것 |
+|---|---|---|
+| 텐서 병렬 | 1, 2 | 통신 오버헤드 대비 지연 단축. 처리량이 2배가 안 되는 이유 |
+| 입력 길이 | 512, 8192 | 8k에서 prefill이 TTFT를 지배하는지, KV 캐시가 동시성을 얼마나 깎는지 |
+| chunked prefill | on, off | 긴 prefill이 다른 요청 첫 토큰을 밀어내는지 |
+| 동시성 | 1, 8, 32 | 배치가 커질 때 통신 몫이 상대적으로 줄어드는지 |
+
+`max-model-len`은 8448로 둔다(8k 입력 8192 + 출력 128을 한 시퀀스에 담아야 해서 8192로는 부족하다).
+조합마다 `max-model-len`을 바꾸지 않는 이유: 바꾸면 KV 캐시 크기가 달라져 표끼리 비교가 안 된다.
+
+기록할 것
+- 표5a(실행별): TTFT p50/p95, TPOT p50, 출력 tok/s, **GPU당 tok/s**, GPU별 VRAM(`smi_after_load.txt`)
+- 표5b(확장 효율): (TP2 tok/s ÷ TP1 tok/s) ÷ 2 × 100 — 100%가 선형, 그 아래는 통신·동기화 비용
+- `server.log`의 `KV cache size`·`Maximum concurrency` 줄: TP=2면 GPU 한 장당 KV가 절반이 되는데
+  총량은 그대로인지(레이어 분할 방식에 따라 달라진다)를 로그로 확인
+- 예상 GPU 시간: 조합 8개 × 동시성 3개, 8k 조합이 무거워 **2~3시간**(L4 2장)
+
 ## 측정 안 하는 것
 - 품질(정확도) 비교: 이번 주 질문이 아님. AWQ 품질은 2주차 평가 하니스에서.
-- 멀티 GPU: 장비 없음.
+- 멀티노드·TP 3장 이상·fp8: 장비 없음. 2장 텐서 병렬만 표5에서 본다.
+- 프록시를 앞에 둔 상태의 지연: 표1·표5는 vLLM에 직접 건 수치다. 프록시 유무 비교는 docs/pii-proxy.md의 다음 항목.

@@ -80,3 +80,21 @@ def test_p99_ttft_not_inflated_by_listen_backlog(mock):
     row = loadgen.run(mock, "m", concurrency=32, num_prompts=128, input_words=8, max_tokens=4)
     assert row["failed"] == 0
     assert row["ttft_ms"]["p99"] < 500
+
+
+def test_run_sweep_dry_run_lists_commands_without_touching_anything(tmp_path):
+    """GPU 없는 곳에서도 표1 스윕 명령을 확인할 수 있어야 한다."""
+    import subprocess
+
+    out = tmp_path / "table1"
+    finished = subprocess.run(
+        ["bash", str(ROOT / "bench" / "run_sweep.sh"), "--dry-run", str(out)],
+        capture_output=True, text=True, check=True, cwd=ROOT,
+    )
+    text = finished.stdout
+    assert "vllm serve Qwen/Qwen2.5-7B-Instruct-AWQ" in text
+    assert "--max-model-len 4096" in text
+    assert "--metric-percentiles 50,95,99" in text
+    assert "c64.json" in text
+    assert "dry run: 아무것도 실행하지 않았다" in text
+    assert not out.exists()
