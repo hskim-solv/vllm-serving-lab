@@ -1,0 +1,5 @@
+# PII 마스킹 프록시(scripts/pii_proxy.py)를 띄울 때만 필요하다.
+# 측정 하니스(bench/*.sh, scripts/summarize*.py, scripts/pii_mask.py)는 표준 라이브러리만 쓴다.
+fastapi>=0.115
+httpx>=0.27
+uvicorn>=0.30
