@@ -5,13 +5,13 @@
 GPU 2장(텐서 병렬)·8k long-context 비교(표5)와, LLM 앞단에서 금융 개인정보를 가리는
 PII 마스킹·프롬프트 인젝션 차단 프록시 프로토타입도 이 저장소에 둡니다.
 
-> 상태 (2026-12-13): 측정 하니스와 계획, 표5(GPU 1장 vs 2장) 스크립트, PII 마스킹 프록시 프로토타입이 있습니다.
-> 아래 표의 수치는 아직 비어 있고, 직접 잰 값만 채웁니다.
+> 상태 (2026-12-18): 표1(동시성 스윕)을 RunPod L4 24GB에서 vLLM 0.35.0으로 실측했습니다(`results/table1/20261218-1048/`).
+> 표2~5는 아직 비어 있고, 직접 잰 값만 채웁니다.
 
 ## 결과
 | 표 | 내용 | 상태 |
 |---|---|---|
-| 표1 | 동시성 1/4/16/64 → TTFT p50·p95·p99, TPOT, 출력 tok/s | 미측정 |
+| 표1 | 동시성 1/4/16/64 → TTFT p50·p95·p99, TPOT, 출력 tok/s | 실측 (2026-12-18, L4 24GB) → [아래 표1](#표1-동시성-스윕-실측-2026-12-18) |
 | 표2 | 일부러 OOM → `gpu_memory_utilization`·`max_model_len` 튜닝 | 미측정 |
 | 표3 | AWQ vs fp16, 100만 토큰당 비용 | 미측정 |
 | 표4 | prefix caching·chunked prefill on/off | 미측정 |
@@ -48,6 +48,32 @@ make tp2-dry       # 표5가 GPU에 보낼 명령만 확인 (아무것도 실행
 ## GPU에서
 [docs/runpod-runbook.md](docs/runpod-runbook.md) 순서대로 `bash bench/run_sweep.sh` 한 번.
 표5는 GPU 2장 인스턴스에서 `bash bench/run_tp2.sh` (2장이 없으면 `TP_LIST=1`로 long-context·chunked prefill만).
+
+## 표1: 동시성 스윕 (실측, 2026-12-18)
+
+RunPod Secure Cloud L4 24GB 1장에서 `bash bench/run_sweep.sh results/table1/20261218-1048` 한 번으로 잰 값이다.
+원자료: [results/table1/20261218-1048/](results/table1/20261218-1048/) (`env.txt`·`kv_cache_lines.txt`·`c*.json`·`c*.txt`·`table1.md`, `server.log`는 로컬 보관).
+
+| 동시성 | 완료 | TTFT p50 (ms) | TTFT p95 (ms) | TTFT p99 (ms) | TPOT p50 (ms) | 출력 tok/s | 요청/s |
+|---|---|---|---|---|---|---|---|
+| 1 | 4 | 33.2 | 34.5 | 34.6 | 18.9 | 52.6 | 0.4 |
+| 4 | 16 | 660.5 | 668.9 | 669.1 | 19.5 | 170.3 | 1.3 |
+| 16 | 64 | 1,104.2 | 2,323.0 | 2,496.7 | 29.0 | 433.1 | 3.4 |
+| 64 | 256 | 1,949.1 | 8,454.1 | 9,144.9 | 99.6 | 650.4 | 5.1 |
+
+측정 조건
+- GPU: NVIDIA L4 24GB (드라이버 595.112.13), EU-RO-1 Secure Cloud, $0.69/hr + 컨테이너 디스크 50GB $0.007/hr = $0.70/hr
+- 서버: vLLM 0.35.0, torch 2.14.0+cu130, Python 3.12.3, PyTorch 2.8.0 템플릿(`runpod/pytorch:3.1.0-cu1320-torch280-ubuntu2404`) + `pip install vllm`
+- 모델: `Qwen/Qwen2.5-7B-Instruct-AWQ`, `--gpu-memory-utilization 0.90 --max-model-len 4096`
+- KV 캐시: 237,568 tokens, 4,096토큰 요청 기준 최대 동시성 58.00x (서버 로그)
+- 부하: `--dataset-name random` 입력 512 / 출력 128 토큰, `--ignore-eos`, seed 0, 요청 수 = 동시성 × 4 (4/16/64/256), `--request-rate inf`
+- 서버 기동(모델 로드·컴파일·KV 초기화)에 92.65초
+
+읽을 때 주의
+- **동시성 1의 TTFT 33ms는 prefix 캐시 히트의 영향이 크다.** vLLM 기본값(prefix caching on)에서 `random` 데이터셋의 512토큰 프롬프트가 요청·단계 사이에 반복돼 서버 로그의 prefix cache hit rate가 17.5~58.3%였다. 캐시를 끈 값은 아니다(표4에서 비교 예정).
+- 각 동시성 1회 측정이다(반복 없음).
+- 동시성 64는 요청 256개를 50.4초에 처리했고, 서버 로그에 Running 39 / Waiting 25가 찍혔다(KV 최대 동시성 58x를 넘는 구간). 그 지점에서 TTFT p99가 p50의 4.7배(9,144.9 vs 1,949.1ms)로 벌어졌다.
+- 이 실행의 총 비용: 계정 잔액 $15.00(충전 $10 + 추천 보너스 $5) → $14.70, 사용 $0.30. Pod는 측정 직후 Terminate(Stop 아님)했다.
 
 ## 표5: GPU 1장 vs 2장(TP=2) · long-context
 
@@ -111,7 +137,7 @@ curl -s localhost:8100/v1/chat/completions -H 'Content-Type: application/json' \
 
 - **모의 서버 수치를 vLLM 실측으로 읽는 것.** `docs/failures.md` F-001의 `62ms · 1,090ms · 67ms`는 GPU 없이
   `scripts/mock_server.py`(첫 토큰 60ms 고정)로 잰 값이고, 드러난 것은 하니스·클라이언트 연결 처리 문제다.
-  GPU에서 잰 표는 아직 하나도 없으며, 표의 `미측정`은 그 뜻이다.
+  표1만 GPU(vLLM 0.35.0, L4 24GB)에서 잰 실측이고, 표2~5의 `미측정`은 측정하지 않았다는 뜻이다.
 - 표에 없는 수치. 이 문서의 `미측정`은 측정하지 않았다는 뜻이고, 추정값을 채우지 않는다.
 - 표5의 TP=2 실측. 스크립트와 요약기만 있고, 2-GPU 인스턴스에서 아직 재지 않았다.
 - PII 프록시의 규제 준수. 정규식으로 잡히는 4종만 다루는 프로토타입이고, 이름·주소·문맥형 개인정보와
