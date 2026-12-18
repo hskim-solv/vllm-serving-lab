@@ -1,0 +1,7 @@
+(EngineCore pid=2985) INFO 12-18 01:48:56 [utils.py:428] Using LBNHC KV cache layout.
+(EngineCore pid=2985) INFO 12-18 01:50:16 [gpu_worker.py:866] Available KV cache memory: 13.26 GiB
+(EngineCore pid=2985) INFO 12-18 01:50:25 [gpu_worker.py:1237] Free memory on device (21.78/22.04 GiB) on startup. Desired GPU memory utilization is (0.9, 19.83 GiB). Actual usage is 5.54 GiB for consumed memory (weights + non-torch), 1.03 GiB for peak activation, and 0.49 GiB for CUDAGraph memory. Replace gpu_memory_utilization config with `--kv-cache-memory=13559889613` (12.63 GiB) to fit into requested memory, or `--kv-cache-memory=15653384704` (14.58 GiB) to fully utilize gpu memory. Current kv cache memory in use is 13.26 GiB.
+(EngineCore pid=2985) INFO 12-18 01:50:29 [extensible_kv_cache.py:710] Memory after warmup: 15.67 GiB free, 0.05 GiB committed to the KV cache, 1.03 GiB kept for transient activations (1.03 GiB allocated at peak, 0.57 GiB of torch reservation growth); 3712 KV cache blocks (12.69 GiB) fit within the requested 19.83 GiB. Torch may reserve up to 8.21 GiB.
+(EngineCore pid=2985) INFO 12-18 01:50:29 [kv_cache_utils.py:1218] GPU KV cache size: 237,568 tokens, Maximum concurrency for 4,096 tokens per request: 58.00x
+(EngineCore pid=2985) INFO 12-18 01:50:29 [extensible_kv_cache.py:546] Extended KV cache to 3712 blocks (12.69 GiB).
+(EngineCore pid=2985) INFO 12-18 01:50:29 [core.py:445] init engine (profile, create kv cache, warmup model) took 92.65 s (compilation: 15.21 s)

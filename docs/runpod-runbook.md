@@ -44,6 +44,13 @@ python3 scripts/loadgen.py --base-url http://127.0.0.1:8100 --concurrency 1 8 --
 프록시 로그에 `{"event": "pii_mask", ...}`와 차단 시 `{"event": "prompt_injection", ...}`가 한 줄씩 남는다.
 프록시를 거친 수치는 표1·표5와 섞지 않는다(마스킹·프록시 홉이 지연에 더해진다).
 
+## 2026-12-18 표1 실측 때의 실제 기록
+- GPU: RunPod Secure Cloud L4 24GB (EU-RO-1), $0.69/hr + 컨테이너 디스크 50GB $0.007/hr = $0.70/hr. Community L4($0.44/hr)는 콘솔에 Out of capacity로 떴다.
+- 템플릿: PyTorch - 2.8.0(`runpod/pytorch:3.1.0-cu1320-torch280-ubuntu2404`), Container Start Command 비움, Container Disk 50GB, Exposed TCP port 22.
+- vllm은 템플릿에 없어서 `pip install --ignore-installed PyJWT && pip install vllm` (vllm 0.35.0, torch 2.14.0+cu130). 첫 시도가 멈춘 이유는 [failures.md F-002](failures.md).
+- 서버 기동(모델 로드·torch.compile·KV 초기화) 92.65초, 스윕 자체는 동시성 1→64까지 약 2분. 배포·설치·회수 포함 Pod 총 가동 약 26분, 사용료 $0.30.
+- 직접 TCP 포트 SSH가 막힌 네트워크에서는 RunPod 프록시 SSH(`ssh <podid>-<해시>@ssh.runpod.io`, PTY 셸)로도 들어갈 수 있다(SCP/SFTP 미지원 → 파일은 base64로 전송).
+
 ## 막혔을 때
 - 서버가 안 뜸: `server.log` 마지막 50줄을 `docs/failures.md`에 옮기고 원인부터 적는다.
 - OOM: 그 자체가 표2 재료. `GPU_UTIL`·`MAX_MODEL_LEN`만 바꿔 다시.
