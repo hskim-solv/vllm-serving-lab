@@ -24,8 +24,9 @@ import math
 import statistics
 import threading
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from urllib.parse import urlparse
+from uuid import uuid4
 
 
 @dataclass
@@ -37,7 +38,8 @@ class ReqResult:
     error: str = ""
 
 
-def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout: float) -> ReqResult:
+def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout: float,
+                request_id: str | None = None) -> ReqResult:
     u = urlparse(base_url)
     conn_cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
     conn = conn_cls(u.hostname, u.port, timeout=timeout)
@@ -50,7 +52,10 @@ def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout
 
     phase = "connect/send"
     try:
-        conn.request("POST", "/v1/completions", body, {"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if request_id is not None:
+            headers["X-Request-Id"] = request_id
+        conn.request("POST", "/v1/completions", body, headers)
         phase = "response headers"
         resp = conn.getresponse()
         if resp.status != 200:
@@ -70,12 +75,22 @@ def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout
             payload = line[5:].strip()
             if payload == b"[DONE]":
                 break
-            ev = json.loads(payload)
+            try:
+                ev = json.loads(payload.decode("utf-8"))
+            except (UnicodeError, ValueError, RecursionError):
+                return failed("invalid stream event")
+            if not isinstance(ev, dict):
+                return failed("invalid stream event")
             # HTTP 200 이후의 오류도 즉시 종료한다. 서버 오류 본문은 저장하지 않는다.
-            choices = ev.get("choices") or []
-            if (ev.get("error") is not None or ev.get("object") == "error"
-                    or any(c.get("finish_reason") == "error" for c in choices)):
+            if ev.get("error") is not None or ev.get("object") == "error":
                 return failed("stream error")
+            choices = ev.get("choices", [])
+            if not isinstance(choices, list) or any(not isinstance(c, dict) for c in choices):
+                return failed("invalid stream event")
+            if any(c.get("finish_reason") == "error" for c in choices):
+                return failed("stream error")
+            if any("text" in c and not isinstance(c["text"], str) for c in choices):
+                return failed("invalid stream event")
             if choices and choices[0].get("text"):
                 if ttft is None:
                     phase = "stream"
@@ -87,7 +102,8 @@ def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout
     except TimeoutError:
         return failed(f"timeout: {phase}")
     except Exception as e:  # 실패도 기록한다
-        return failed(repr(e))
+        # Exception details can include bytes from the response.
+        return failed(type(e).__name__)
     finally:
         conn.close()
 
@@ -106,12 +122,20 @@ def percentiles_ms(samples: list[float], levels: tuple[int, ...]) -> dict:
 
 
 def run(base_url: str, model: str, concurrency: int, num_prompts: int,
-        input_words: int, max_tokens: int, timeout: float = 600) -> dict:
+        input_words: int | list[int], max_tokens: int, timeout: float = 600,
+        *, details: bool = False) -> dict:
     if concurrency <= 0 or num_prompts <= 0:
         raise ValueError("concurrency and num_prompts must be positive")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
-    prompt = " ".join(["hello"] * input_words)
+    lengths = input_words if isinstance(input_words, list) else [input_words]
+    if not lengths or any(type(size) is not int or size <= 0 for size in lengths):
+        raise ValueError("input_words must contain positive integers")
+    if len(lengths) > 1 and not details:
+        raise ValueError("multiple input_words lengths require details")
+    prompts = {size: " ".join(["hello"] * size) for size in set(lengths)}
+    run_id = uuid4().hex if details else None
+    records = [None] * num_prompts if details else None
     results: list[ReqResult] = []
     worker_errors: list[Exception] = []
     lock = threading.Lock()
@@ -126,7 +150,17 @@ def run(base_url: str, model: str, concurrency: int, num_prompts: int,
             if i is None:
                 return
             try:
-                r = one_request(base_url, model, prompt, max_tokens, timeout)
+                size = lengths[i % len(lengths)]
+                request_id = f"{run_id}-{i}" if details else None
+                r = one_request(base_url, model, prompts[size], max_tokens, timeout, request_id)
+                if records is not None:
+                    # Each index belongs to one worker, independent of completion order.
+                    records[i] = {
+                        "request_id": request_id, "input_words": size, "ok": r.ok,
+                        "error": None if r.ok else r.error,
+                        "ttft_ms": round(r.ttft_s * 1000, 3) if r.ok else None,
+                        "e2e_ms": round(r.e2e_s * 1000, 3),
+                    }
             except Exception as exc:
                 # 통신 실패는 ReqResult로 온다. 작업자 자체가 중단되면 실행을 폐기한다.
                 with lock:
@@ -152,6 +186,7 @@ def run(base_url: str, model: str, concurrency: int, num_prompts: int,
     tpot_ms = [(r.e2e_s - r.ttft_s) / (r.out_tokens - 1) * 1000 for r in ok if r.out_tokens > 1]
     out_tok = sum(r.out_tokens for r in ok)
     return {
+        **({"requests": records} if details else {}),
         "concurrency": concurrency,
         "timeout_s": timeout,
         "num_prompts": num_prompts,
@@ -176,7 +211,9 @@ def main() -> None:
     p.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct-AWQ")
     p.add_argument("--concurrency", type=int, nargs="+", default=[1, 4, 16, 64])
     p.add_argument("--num-prompts", type=int, default=0, help="0이면 동시성×4")
-    p.add_argument("--input-words", type=int, default=512)
+    p.add_argument("--input-words", type=int, nargs="+", default=[512],
+                   help="합성 입력 단어 수. 여러 길이는 --details와 함께 순환 사용")
+    p.add_argument("--details", action="store_true", help="요청 ID별 길이, 결과, 지연 기록")
     p.add_argument("--max-tokens", type=int, default=128)
     p.add_argument("--timeout", type=float, default=600,
                    help="소켓 작업별 제한 시간(초). 요청 전체 기한과 다름")
@@ -192,10 +229,15 @@ def main() -> None:
         p.error("invalid --base-url")
     if not math.isfinite(a.timeout) or a.timeout <= 0:
         p.error("--timeout must be finite and positive")
+    if any(size <= 0 for size in a.input_words):
+        p.error("--input-words must be positive")
+    if len(a.input_words) > 1 and not a.details:
+        p.error("multiple --input-words lengths require --details")
     rows = []
     for c in a.concurrency:
         n = a.num_prompts or c * 4
-        rows.append(run(a.base_url, a.model, c, n, a.input_words, a.max_tokens, a.timeout))
+        rows.append(run(a.base_url, a.model, c, n, a.input_words, a.max_tokens,
+                        a.timeout, details=a.details))
         print(json.dumps(rows[-1], ensure_ascii=False, allow_nan=False))
     if a.out:
         with open(a.out, "w") as f:

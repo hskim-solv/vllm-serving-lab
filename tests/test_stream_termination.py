@@ -129,3 +129,23 @@ def test_timeout_then_success(stalled, phase):
 def test_invalid_timeout_rejected_before_dispatch(timeout):
     with pytest.raises(ValueError, match="timeout"):
         loadgen.run("unused", "mock", 1, 1, 1, 4, timeout=timeout)
+
+
+@pytest.mark.parametrize("payload", [
+    b'{"choices":[{"text":12}]}',
+    b'{"choices":[{"text":true}]}',
+    b'{"choices":[{"text":["a"]}]}',
+    b'{"choices":[{"text":{"detail":"synthetic marker"}}]}',
+    b'{"choices":"synthetic marker"}',
+    b'{"choices":[1]}',
+    b'{"detail":"synthetic marker\xff"}',
+    b'{"broken":"synthetic marker"',
+    b'[]',
+])
+def test_malformed_event_cannot_supply_text_or_echo_payload(payload):
+    bad = b"data: " + payload + b"\n\n"
+    row = run_streams(bad + DONE, TEXT + bad + DONE, TEXT + DONE)
+    assert "synthetic marker" not in json.dumps(row)
+    assert row["errors"] == ["invalid stream event"]
+    assert (row["completed"], row["failed"]) == (1, 2)
+    assert (row["ttft_samples"], row["tpot_samples"]) == (1, 0)
