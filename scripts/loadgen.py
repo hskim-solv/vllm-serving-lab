@@ -10,7 +10,8 @@
 - TPOT: (전체 지연 − TTFT) / (출력 토큰 − 1)
 - 처리량: 전체 출력 토큰 / 벽시계 시간
 
-이 하니스는 텍스트가 있는 청크 하나를 한 토큰으로 가정한다.
+텍스트를 한 번 이상 받고 오류 없이 [DONE]에 도달한 요청만 성공이다.
+이 하니스는 성공 요청에서 텍스트가 있는 청크 하나를 한 토큰으로 가정한다.
 ttft_samples는 성공 요청 수, tpot_samples는 그중 청크가 두 개 이상인 요청 수다.
 표본이 없는 통계는 JSON null로 표시한다.
 """
@@ -42,34 +43,44 @@ def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout
     body = json.dumps({"model": model, "prompt": prompt, "max_tokens": max_tokens,
                        "stream": True, "ignore_eos": True, "temperature": 0})
     t0 = time.perf_counter()
+
+    def failed(reason: str) -> ReqResult:
+        return ReqResult(False, e2e_s=time.perf_counter() - t0, error=reason)
+
     try:
         conn.request("POST", "/v1/completions", body, {"Content-Type": "application/json"})
         resp = conn.getresponse()
         if resp.status != 200:
-            return ReqResult(False, error=f"HTTP {resp.status}")
+            return failed(f"HTTP {resp.status}")
         ttft = None
         n = 0
         while True:
             line = resp.readline()
             if not line:
-                break
+                return failed("incomplete stream")
             line = line.strip()
+            if line.startswith(b"event:") and line[6:].strip() == b"error":
+                return failed("stream error")
             if not line.startswith(b"data:"):
                 continue
             payload = line[5:].strip()
             if payload == b"[DONE]":
                 break
             ev = json.loads(payload)
-            if ev.get("choices") and ev["choices"][0].get("text"):
+            # HTTP 200 이후의 오류도 즉시 종료한다. 서버 오류 본문은 저장하지 않는다.
+            choices = ev.get("choices") or []
+            if (ev.get("error") is not None or ev.get("object") == "error"
+                    or any(c.get("finish_reason") == "error" for c in choices)):
+                return failed("stream error")
+            if choices and choices[0].get("text"):
                 if ttft is None:
                     ttft = time.perf_counter() - t0
                 n += 1
-        e2e = time.perf_counter() - t0
         if ttft is None:
-            return ReqResult(False, e2e_s=e2e, error="no tokens")
-        return ReqResult(True, ttft, e2e, n)
+            return failed("no tokens")
+        return ReqResult(True, ttft, time.perf_counter() - t0, n)
     except Exception as e:  # 실패도 기록한다
-        return ReqResult(False, e2e_s=time.perf_counter() - t0, error=repr(e))
+        return failed(repr(e))
     finally:
         conn.close()
 
