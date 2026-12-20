@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
 import statistics
 import threading
 import time
@@ -47,11 +48,14 @@ def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout
     def failed(reason: str) -> ReqResult:
         return ReqResult(False, e2e_s=time.perf_counter() - t0, error=reason)
 
+    phase = "connect/send"
     try:
         conn.request("POST", "/v1/completions", body, {"Content-Type": "application/json"})
+        phase = "response headers"
         resp = conn.getresponse()
         if resp.status != 200:
             return failed(f"HTTP {resp.status}")
+        phase = "first text"
         ttft = None
         n = 0
         while True:
@@ -74,11 +78,14 @@ def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout
                 return failed("stream error")
             if choices and choices[0].get("text"):
                 if ttft is None:
+                    phase = "stream"
                     ttft = time.perf_counter() - t0
                 n += 1
         if ttft is None:
             return failed("no tokens")
         return ReqResult(True, ttft, time.perf_counter() - t0, n)
+    except TimeoutError:
+        return failed(f"timeout: {phase}")
     except Exception as e:  # 실패도 기록한다
         return failed(repr(e))
     finally:
@@ -100,6 +107,8 @@ def percentiles_ms(samples: list[float], levels: tuple[int, ...]) -> dict:
 
 def run(base_url: str, model: str, concurrency: int, num_prompts: int,
         input_words: int, max_tokens: int, timeout: float = 600) -> dict:
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
     prompt = " ".join(["hello"] * input_words)
     results: list[ReqResult] = []
     lock = threading.Lock()
@@ -129,6 +138,7 @@ def run(base_url: str, model: str, concurrency: int, num_prompts: int,
     out_tok = sum(r.out_tokens for r in ok)
     return {
         "concurrency": concurrency,
+        "timeout_s": timeout,
         "num_prompts": num_prompts,
         "completed": len(ok),
         "failed": len(results) - len(ok),
@@ -153,12 +163,16 @@ def main() -> None:
     p.add_argument("--num-prompts", type=int, default=0, help="0이면 동시성×4")
     p.add_argument("--input-words", type=int, default=512)
     p.add_argument("--max-tokens", type=int, default=128)
+    p.add_argument("--timeout", type=float, default=600,
+                   help="소켓 작업별 제한 시간(초). 요청 전체 기한과 다름")
     p.add_argument("--out", default="")
     a = p.parse_args()
+    if not math.isfinite(a.timeout) or a.timeout <= 0:
+        p.error("--timeout must be finite and positive")
     rows = []
     for c in a.concurrency:
         n = a.num_prompts or c * 4
-        rows.append(run(a.base_url, a.model, c, n, a.input_words, a.max_tokens))
+        rows.append(run(a.base_url, a.model, c, n, a.input_words, a.max_tokens, a.timeout))
         print(json.dumps(rows[-1], ensure_ascii=False, allow_nan=False))
     if a.out:
         with open(a.out, "w") as f:

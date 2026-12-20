@@ -17,8 +17,13 @@ ERROR = b'data: {"error":{"message":"synthetic detail"}}\n\n'
 DONE = b"data: [DONE]\n\n"
 
 
-def run_streams(*streams):
+def run_streams(*streams, timeout=2):
     responses = iter(streams)
+    server_errors = []
+
+    class Server(HTTPServer):
+        def handle_error(self, request, client_address):
+            server_errors.append(sys.exc_info()[1])
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -26,21 +31,34 @@ def run_streams(*streams):
 
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
+            stream = next(responses)
+            if stream is None:  # 헤더도 보내지 않는다.
+                self.wait_for_close()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            self.wfile.write(next(responses))
+            if callable(stream):
+                stream(self)
+            else:
+                self.wfile.write(stream)
 
-    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        def wait_for_close(self):
+            # 단일 서버 스레드가 연결 종료를 봐야 다음 요청이 처리된다.
+            self.connection.settimeout(2)
+            assert self.rfile.read(1) == b""
+
+    with Server(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))
         thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}"
             row = loadgen.run(url, "mock", concurrency=1, num_prompts=len(streams),
-                              input_words=1, max_tokens=4, timeout=2)
+                              input_words=1, max_tokens=4, timeout=timeout)
         finally:
             server.shutdown()
             thread.join()
+    assert not server_errors
     json.dumps(row, allow_nan=False)
     return row
 
@@ -81,3 +99,33 @@ def test_success_survives_metadata_and_a_prior_failed_request():
     assert (row["completed"], row["failed"]) == (1, 1)
     assert row["ttft_samples"] == row["tpot_samples"] == 1
     assert row["tpot_ms"]["p50"] is not None
+
+
+def stall_after(prefix):
+    def send(handler):
+        handler.wfile.write(prefix)
+        handler.wait_for_close()
+    return send
+
+
+@pytest.mark.parametrize(("stalled", "phase"), [
+    (None, "response headers"),
+    (stall_after(b": heartbeat\n\n"), "first text"),
+    (stall_after(TEXT * 2), "stream"),
+])
+def test_timeout_then_success(stalled, phase):
+    row = run_streams(stalled, TEXT + DONE, timeout=0.25)
+    assert (row["completed"], row["failed"]) == (1, 1)
+    assert row["errors"] == [f"timeout: {phase}"]
+    assert row["timeout_s"] == 0.25
+    assert (row["ttft_samples"], row["tpot_samples"]) == (1, 0)
+    assert row["tpot_ms"]["p95"] is None
+    # 정상 텍스트 한 개만 분자에 남고, 시간 초과 대기도 분모에 남는다.
+    assert row["duration_s"] >= 0.24
+    assert row["output_throughput_tok_s"] * row["duration_s"] == pytest.approx(1, abs=0.02)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
+def test_invalid_timeout_rejected_before_dispatch(timeout):
+    with pytest.raises(ValueError, match="timeout"):
+        loadgen.run("unused", "mock", 1, 1, 1, 4, timeout=timeout)

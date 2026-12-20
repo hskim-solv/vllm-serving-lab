@@ -71,12 +71,13 @@ def test_single_chunk_cli_keeps_ttft_without_tpot(mock, tmp_path, monkeypatch, c
     output = tmp_path / "rows.json"
     monkeypatch.setattr(sys, "argv", [
         "loadgen.py", "--base-url", mock, "--concurrency", "2",
-        "--num-prompts", "2", "--max-tokens", "1", "--out", str(output),
+        "--num-prompts", "2", "--max-tokens", "1", "--timeout", "2.5", "--out", str(output),
     ])
     loadgen.main()
     row = json.loads(capsys.readouterr().out)
     json.dumps(row, allow_nan=False)
     assert json.loads(output.read_text()) == [row]
+    assert row["timeout_s"] == 2.5
     assert row["completed"] == row["ttft_samples"] == 2
     assert row["ttft_ms"]["p95"] > 0
     assert row["tpot_samples"] == 0
