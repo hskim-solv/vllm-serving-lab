@@ -9,6 +9,10 @@
 - TTFT: 요청 보낸 시각 → 첫 토큰 청크 도착
 - TPOT: (전체 지연 − TTFT) / (출력 토큰 − 1)
 - 처리량: 전체 출력 토큰 / 벽시계 시간
+
+이 하니스는 텍스트가 있는 청크 하나를 한 토큰으로 가정한다.
+ttft_samples는 성공 요청 수, tpot_samples는 그중 청크가 두 개 이상인 요청 수다.
+표본이 없는 통계는 JSON null로 표시한다.
 """
 from __future__ import annotations
 
@@ -79,6 +83,10 @@ def pct(xs: list[float], p: float) -> float:
     return xs[lo] + (xs[hi] - xs[lo]) * (k - lo)
 
 
+def percentiles_ms(samples: list[float], levels: tuple[int, ...]) -> dict:
+    return {f"p{p}": round(pct(samples, p), 2) if samples else None for p in levels}
+
+
 def run(base_url: str, model: str, concurrency: int, num_prompts: int,
         input_words: int, max_tokens: int, timeout: float = 600) -> dict:
     prompt = " ".join(["hello"] * input_words)
@@ -116,10 +124,13 @@ def run(base_url: str, model: str, concurrency: int, num_prompts: int,
         "errors": sorted({r.error for r in results if not r.ok})[:5],
         "duration_s": round(wall, 3),
         "output_throughput_tok_s": round(out_tok / wall, 2) if wall else 0.0,
-        "ttft_ms": {"p50": round(pct(ttft_ms, 50), 2), "p95": round(pct(ttft_ms, 95), 2),
-                    "p99": round(pct(ttft_ms, 99), 2),
-                    "mean": round(statistics.fmean(ttft_ms), 2) if ttft_ms else float("nan")},
-        "tpot_ms": {"p50": round(pct(tpot_ms, 50), 2), "p95": round(pct(tpot_ms, 95), 2)},
+        "ttft_samples": len(ttft_ms),
+        "tpot_samples": len(tpot_ms),
+        "ttft_ms": {
+            **percentiles_ms(ttft_ms, (50, 95, 99)),
+            "mean": round(statistics.fmean(ttft_ms), 2) if ttft_ms else None,
+        },
+        "tpot_ms": percentiles_ms(tpot_ms, (50, 95)),
     }
 
 
@@ -137,10 +148,10 @@ def main() -> None:
     for c in a.concurrency:
         n = a.num_prompts or c * 4
         rows.append(run(a.base_url, a.model, c, n, a.input_words, a.max_tokens))
-        print(json.dumps(rows[-1], ensure_ascii=False))
+        print(json.dumps(rows[-1], ensure_ascii=False, allow_nan=False))
     if a.out:
         with open(a.out, "w") as f:
-            json.dump(rows, f, ensure_ascii=False, indent=2)
+            json.dump(rows, f, ensure_ascii=False, allow_nan=False, indent=2)
 
 
 if __name__ == "__main__":

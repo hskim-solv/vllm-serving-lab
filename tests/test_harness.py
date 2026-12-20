@@ -55,11 +55,46 @@ def test_loadgen_measures_mock_latency(mock):
     # 토큰 간 5ms
     assert 4 <= row["tpot_ms"]["p50"] <= 30
     assert row["output_throughput_tok_s"] > 0
+    assert row["ttft_samples"] == row["tpot_samples"] == 8
 
 
 def test_loadgen_records_failures():
     row = loadgen.run(f"http://127.0.0.1:{free_port()}", "m", 2, 2, 4, 4, timeout=2)
     assert row["completed"] == 0 and row["failed"] == 2 and row["errors"]
+    json.dumps(row, allow_nan=False)
+    assert row["ttft_samples"] == row["tpot_samples"] == 0
+    assert row["ttft_ms"] == {"p50": None, "p95": None, "p99": None, "mean": None}
+    assert row["tpot_ms"] == {"p50": None, "p95": None}
+
+
+def test_single_chunk_cli_keeps_ttft_without_tpot(mock, tmp_path, monkeypatch, capsys):
+    output = tmp_path / "rows.json"
+    monkeypatch.setattr(sys, "argv", [
+        "loadgen.py", "--base-url", mock, "--concurrency", "2",
+        "--num-prompts", "2", "--max-tokens", "1", "--out", str(output),
+    ])
+    loadgen.main()
+    row = json.loads(capsys.readouterr().out)
+    json.dumps(row, allow_nan=False)
+    assert json.loads(output.read_text()) == [row]
+    assert row["completed"] == row["ttft_samples"] == 2
+    assert row["ttft_ms"]["p95"] > 0
+    assert row["tpot_samples"] == 0
+    assert row["tpot_ms"] == {"p50": None, "p95": None}
+
+
+def test_mixed_latency_denominators(monkeypatch):
+    replies = iter([
+        loadgen.ReqResult(True, 0.01, 0.03, 3),
+        loadgen.ReqResult(True, 0.03, 0.03, 1),
+        loadgen.ReqResult(False, error="timeout"),
+    ])
+    monkeypatch.setattr(loadgen, "one_request", lambda *args: next(replies))
+    row = loadgen.run("unused", "m", 1, 3, 4, 3)
+    assert (row["completed"], row["failed"]) == (2, 1)
+    assert (row["ttft_samples"], row["tpot_samples"]) == (2, 1)
+    assert row["ttft_ms"]["mean"] == 20
+    assert row["tpot_ms"] == {"p50": 10, "p95": 10}
 
 
 def test_summarize_never_invents_values(tmp_path):
