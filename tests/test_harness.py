@@ -134,3 +134,37 @@ def test_run_sweep_dry_run_lists_commands_without_touching_anything(tmp_path):
     assert "c64.json" in text
     assert "dry run: 아무것도 실행하지 않았다" in text
     assert not out.exists()
+
+
+@pytest.mark.parametrize("args", [
+    ["--concurrency", "1", "0"],
+    ["--concurrency", "-1"],
+    ["--num-prompts", "-3"],
+    ["--base-url", "http://127.0.0.1:99999"],
+])
+def test_invalid_sweep_never_dispatches(args, tmp_path, monkeypatch, capsys):
+    output = tmp_path / "invalid.json"
+    monkeypatch.setattr(sys, "argv", ["loadgen.py", "--out", str(output), *args])
+    monkeypatch.setattr(loadgen, "run", lambda *a: pytest.fail("invalid sweep started"))
+    with pytest.raises(SystemExit) as exit_info:
+        loadgen.main()
+    assert exit_info.value.code == 2
+    assert not output.exists() and not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("concurrency", "count"), [(0, 3), (-1, 3), (1, 0), (1, -3)])
+def test_invalid_run_counts(concurrency, count):
+    with pytest.raises(ValueError):
+        loadgen.run("unused", "m", concurrency, count, 1, 1)
+
+
+def test_missing_worker_result_aborts_run(monkeypatch):
+    replies = iter([loadgen.ReqResult(True, 0.01, 0.02, 2)])
+
+    def broken(*args):
+        return next(replies)  # 두 번째 요청에서 작업자 예외
+
+    monkeypatch.setattr(loadgen, "one_request", broken)
+    with pytest.raises(RuntimeError, match="1/3") as error:
+        loadgen.run("unused", "m", 1, 3, 1, 2)
+    assert isinstance(error.value.__cause__, StopIteration)

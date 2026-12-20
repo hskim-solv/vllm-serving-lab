@@ -78,3 +78,26 @@ python3 -m pytest -q tests/test_stream_termination.py -k timeout
 
 AI가 Python 3.12.16과 pytest 9.2.0으로 실행한 로컬 모의 검사다.
 연결·송신 중 시간 초과, vLLM 내부 슬롯 반환과 GPU 성능은 검증하지 않았다.
+
+## F-005 (2026-12-20) 요청 수가 맞지 않는 실행 제외
+
+실패율을 계산하기 전에 `completed + failed == num_prompts`를 확인한다.
+`72a4e75e`에서 다음 두 명령은 모두 요청 3건, 성공 0건, 실패 0건을 출력했다.
+첫 번째는 작업자가 없었고, 두 번째는 포트를 읽는 중 작업자가 종료됐다.
+
+```bash
+python3 scripts/loadgen.py --concurrency 0 --num-prompts 3
+python3 scripts/loadgen.py --base-url http://127.0.0.1:99999 --concurrency 1 --num-prompts 3
+```
+
+이제 둘 다 요청을 보내기 전에 종료 코드 2로 끝나며 결과 행을 쓰지 않는다.
+CLI의 `--num-prompts 0`은 기존처럼 동시성의 네 배를 뜻한다.
+실행 중 작업자가 중단되면 확보한 결과 수와 계획한 수를 표시하고 해당 실행을 중단한다.
+실제 통신 실패는 계속 실패 건수에 포함한다.
+
+```bash
+python3 -m pytest -q tests/test_harness.py -k 'invalid or missing_worker or records_failures'
+```
+
+AI가 Python 3.12.16과 pytest 9.2.0에서 합성 작업자 예외와 로컬 연결 실패를 검사했다.
+결과가 1/3만 남은 실행을 허용하면 작업자 예외 검사가 실패한다.

@@ -107,20 +107,31 @@ def percentiles_ms(samples: list[float], levels: tuple[int, ...]) -> dict:
 
 def run(base_url: str, model: str, concurrency: int, num_prompts: int,
         input_words: int, max_tokens: int, timeout: float = 600) -> dict:
+    if concurrency <= 0 or num_prompts <= 0:
+        raise ValueError("concurrency and num_prompts must be positive")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
     prompt = " ".join(["hello"] * input_words)
     results: list[ReqResult] = []
+    worker_errors: list[Exception] = []
     lock = threading.Lock()
     counter = iter(range(num_prompts))
 
     def worker():
         while True:
             with lock:
+                if worker_errors:
+                    return
                 i = next(counter, None)
             if i is None:
                 return
-            r = one_request(base_url, model, prompt, max_tokens, timeout)
+            try:
+                r = one_request(base_url, model, prompt, max_tokens, timeout)
+            except Exception as exc:
+                # 통신 실패는 ReqResult로 온다. 작업자 자체가 중단되면 실행을 폐기한다.
+                with lock:
+                    worker_errors.append(exc)
+                return
             with lock:
                 results.append(r)
 
@@ -131,6 +142,10 @@ def run(base_url: str, model: str, concurrency: int, num_prompts: int,
     for t in threads:
         t.join()
     wall = time.perf_counter() - t0
+
+    if len(results) != num_prompts:
+        cause = worker_errors[0] if worker_errors else None
+        raise RuntimeError(f"incomplete run: {len(results)}/{num_prompts} results") from cause
 
     ok = [r for r in results if r.ok]
     ttft_ms = [r.ttft_s * 1000 for r in ok]
@@ -167,6 +182,14 @@ def main() -> None:
                    help="소켓 작업별 제한 시간(초). 요청 전체 기한과 다름")
     p.add_argument("--out", default="")
     a = p.parse_args()
+    if any(c <= 0 for c in a.concurrency) or a.num_prompts < 0:
+        p.error("--concurrency must be positive and --num-prompts must be nonnegative")
+    try:
+        endpoint = urlparse(a.base_url)
+        if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.port == 0:
+            p.error("--base-url requires an HTTP(S) host and a valid port")
+    except ValueError:
+        p.error("invalid --base-url")
     if not math.isfinite(a.timeout) or a.timeout <= 0:
         p.error("--timeout must be finite and positive")
     rows = []
