@@ -31,6 +31,7 @@ class ReqResult:
     out_tokens: int | None = None
     error: str = ""
     text_chunks: int = 0
+    phases: tuple[float, float, float, float] | None = None
 
 
 def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout: float) -> ReqResult:
@@ -42,8 +43,12 @@ def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout
                        "ignore_eos": True, "temperature": 0})
     t0 = time.perf_counter()
     try:
+        conn.connect()
+        connected = time.perf_counter()
         conn.request("POST", "/v1/completions", body, {"Content-Type": "application/json"})
+        sent = time.perf_counter()
         resp = conn.getresponse()
+        headers = time.perf_counter()
         if resp.status != 200:
             return ReqResult(False, error=f"HTTP {resp.status}")
         ttft = None
@@ -79,7 +84,8 @@ def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout
         e2e = time.perf_counter() - t0
         if ttft is None:
             return ReqResult(False, e2e_s=e2e, error="no tokens")
-        return ReqResult(True, ttft, e2e, tokens, text_chunks=chunks)
+        phases = (connected - t0, sent - connected, headers - sent, ttft - (headers - t0))
+        return ReqResult(True, ttft, e2e, tokens, text_chunks=chunks, phases=phases)
     except Exception as e:  # 실패도 기록한다
         return ReqResult(False, e2e_s=time.perf_counter() - t0, error=repr(e))
     finally:
@@ -96,9 +102,10 @@ def pct(xs: list[float], p: float) -> float:
 
 
 def run(base_url: str, model: str, concurrency: int, num_prompts: int,
-        input_words: int, max_tokens: int, timeout: float = 600) -> dict:
+        input_words: int, max_tokens: int, timeout: float = 600, *, timings: bool = False) -> dict:
     prompt = " ".join(["hello"] * input_words)
     results: list[ReqResult] = []
+    samples = []
     lock = threading.Lock()
     counter = iter(range(num_prompts))
 
@@ -108,9 +115,17 @@ def run(base_url: str, model: str, concurrency: int, num_prompts: int,
                 i = next(counter, None)
             if i is None:
                 return
+            started = time.perf_counter() - t0
             r = one_request(base_url, model, prompt, max_tokens, timeout)
             with lock:
                 results.append(r)
+                if timings:
+                    record = {"id": i, "start": round(started * 1000, 3), "ok": r.ok,
+                              "ttft": round(r.ttft_s * 1000, 3) if r.ok else None}
+                    if r.phases:
+                        names = ("connect", "send", "headers", "first_text")
+                        record.update(zip(names, (round(t * 1000, 3) for t in r.phases)))
+                    samples.append(record)
 
     t0 = time.perf_counter()
     threads = [threading.Thread(target=worker) for _ in range(concurrency)]
@@ -134,6 +149,7 @@ def run(base_url: str, model: str, concurrency: int, num_prompts: int,
         return {f"p{p}": round(pct(values, p), 2) if values else None for p in points}
 
     return {
+        **({"timings_ms": sorted(samples, key=lambda s: s["id"])} if timings else {}),
         "concurrency": concurrency,
         "num_prompts": num_prompts,
         "completed": len(ok),
@@ -160,15 +176,17 @@ def main() -> None:
     p.add_argument("--input-words", type=int, default=512)
     p.add_argument("--max-tokens", type=int, default=128)
     p.add_argument("--out", default="")
+    p.add_argument("--timings", action="store_true",
+                   help="요청별 시작 오프셋과 성공 응답의 단계별 소요 시간을 ms로 기록")
     a = p.parse_args()
     rows = []
     for c in a.concurrency:
         n = a.num_prompts or c * 4
-        rows.append(run(a.base_url, a.model, c, n, a.input_words, a.max_tokens))
-        print(json.dumps(rows[-1], ensure_ascii=False))
+        rows.append(run(a.base_url, a.model, c, n, a.input_words, a.max_tokens, timings=a.timings))
+        print(json.dumps(rows[-1], ensure_ascii=False, allow_nan=False))
     if a.out:
         with open(a.out, "w") as f:
-            json.dump(rows, f, ensure_ascii=False, indent=2)
+            json.dump(rows, f, ensure_ascii=False, indent=2, allow_nan=False)
 
 
 if __name__ == "__main__":

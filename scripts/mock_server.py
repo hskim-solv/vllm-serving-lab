@@ -11,6 +11,7 @@ import argparse
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -69,6 +70,20 @@ class _Server(ThreadingHTTPServer):
     request_queue_size = 256
     daemon_threads = True
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # No thread per connection. Keep headroom above the default 64 clients.
+        self._workers = ThreadPoolExecutor(max_workers=128, thread_name_prefix="mock-sse")
+
+    def process_request(self, request, client_address):
+        request.settimeout(5)
+        self._workers.submit(self.process_request_thread, request, client_address)
+
+    def server_close(self):
+        super().server_close()
+        if hasattr(self, "_workers"):
+            self._workers.shutdown(wait=True)
+
     def handle_error(self, request, client_address):  # 클라이언트 끊김 소음 억제
         pass
 
@@ -92,3 +107,4 @@ if __name__ == "__main__":
             time.sleep(3600)
     except KeyboardInterrupt:
         s.shutdown()
+        s.server_close()

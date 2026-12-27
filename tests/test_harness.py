@@ -45,6 +45,7 @@ def mock():
     srv = mock_server.serve(port, ttft_ms=80, itl_ms=5)
     yield f"http://127.0.0.1:{port}"
     srv.shutdown()
+    srv.server_close()
 
 
 def test_loadgen_measures_mock_latency(mock):
@@ -77,9 +78,11 @@ def test_summarize_never_invents_values(tmp_path):
 
 def test_p99_ttft_not_inflated_by_listen_backlog(mock):
     # F-001 회귀 테스트: 연결이 몰려도 하니스 자체가 1초짜리 꼬리를 만들면 안 된다
-    row = loadgen.run(mock, "m", concurrency=32, num_prompts=128, input_words=8, max_tokens=4)
+    row = loadgen.run(mock, "m", concurrency=32, num_prompts=128, input_words=8,
+                      max_tokens=4, timings=True)
     assert row["failed"] == 0
-    assert row["ttft_ms"]["p99"] < 500
+    tail = sorted(row["timings_ms"], key=lambda r: -r["ttft"])[:4]
+    assert row["ttft_ms"]["p99"] < 500, json.dumps(tail)
 
 
 def test_run_sweep_dry_run_lists_commands_without_touching_anything(tmp_path):
