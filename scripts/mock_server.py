@@ -53,6 +53,10 @@ def make_handler(ttft_ms: float, itl_ms: float):
                     time.sleep(itl_ms / 1000)
                 ev = {"choices": [{"index": 0, "text": " tok"}]}
                 chunk(f"data: {json.dumps(ev)}\n\n".encode())
+            if (body.get("stream_options") or {}).get("include_usage"):
+                # The mock emits one synthetic token per chunk by construction.
+                event = {"choices": [], "usage": {"completion_tokens": max_tokens}}
+                chunk(f"data: {json.dumps(event)}\n\n".encode())
             chunk(b"data: [DONE]\n\n")
             chunk(b"")
 

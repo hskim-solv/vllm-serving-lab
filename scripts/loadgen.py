@@ -6,9 +6,10 @@
 2) 클라이언트 쪽에서 본 TTFT 분포(특히 P99)를 따로 확인하는 용도다.
 
 정의
-- TTFT: 요청 보낸 시각 → 첫 토큰 청크 도착
+- TTFT: 요청 보낸 시각 → 첫 비어 있지 않은 텍스트 청크 도착
 - TPOT: (전체 지연 − TTFT) / (출력 토큰 − 1)
-- 처리량: 전체 출력 토큰 / 벽시계 시간
+- 처리량: 성공 응답의 usage.completion_tokens 합계 / 벽시계 시간
+- 성공 응답 하나라도 usage가 없으면 토큰 기반 지표는 null로 둔다.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ import json
 import statistics
 import threading
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from urllib.parse import urlparse
 
 
@@ -27,8 +28,9 @@ class ReqResult:
     ok: bool
     ttft_s: float = 0.0
     e2e_s: float = 0.0
-    out_tokens: int = 0
+    out_tokens: int | None = None
     error: str = ""
+    text_chunks: int = 0
 
 
 def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout: float) -> ReqResult:
@@ -36,7 +38,8 @@ def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout
     conn_cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
     conn = conn_cls(u.hostname, u.port, timeout=timeout)
     body = json.dumps({"model": model, "prompt": prompt, "max_tokens": max_tokens,
-                       "stream": True, "ignore_eos": True, "temperature": 0})
+                       "stream": True, "stream_options": {"include_usage": True},
+                       "ignore_eos": True, "temperature": 0})
     t0 = time.perf_counter()
     try:
         conn.request("POST", "/v1/completions", body, {"Content-Type": "application/json"})
@@ -44,11 +47,12 @@ def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout
         if resp.status != 200:
             return ReqResult(False, error=f"HTTP {resp.status}")
         ttft = None
-        n = 0
+        chunks = 0
+        tokens = None
         while True:
             line = resp.readline()
             if not line:
-                break
+                return ReqResult(False, error="incomplete stream")
             line = line.strip()
             if not line.startswith(b"data:"):
                 continue
@@ -56,14 +60,26 @@ def one_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout
             if payload == b"[DONE]":
                 break
             ev = json.loads(payload)
+            if "error" in ev:
+                return ReqResult(False, error="stream error")
+            usage = ev.get("usage")
+            if usage is not None:
+                count = usage.get("completion_tokens") if isinstance(usage, dict) else None
+                if type(count) is not int or not 0 < count <= max_tokens:
+                    return ReqResult(False, error="invalid completion_tokens")
+                if tokens is not None:
+                    return ReqResult(False, error="ambiguous usage")
+                tokens = count
             if ev.get("choices") and ev["choices"][0].get("text"):
+                if usage is None and tokens is not None:
+                    return ReqResult(False, error="text after usage")
                 if ttft is None:
                     ttft = time.perf_counter() - t0
-                n += 1
+                chunks += 1
         e2e = time.perf_counter() - t0
         if ttft is None:
             return ReqResult(False, e2e_s=e2e, error="no tokens")
-        return ReqResult(True, ttft, e2e, n)
+        return ReqResult(True, ttft, e2e, tokens, text_chunks=chunks)
     except Exception as e:  # 실패도 기록한다
         return ReqResult(False, e2e_s=time.perf_counter() - t0, error=repr(e))
     finally:
@@ -106,8 +122,17 @@ def run(base_url: str, model: str, concurrency: int, num_prompts: int,
 
     ok = [r for r in results if r.ok]
     ttft_ms = [r.ttft_s * 1000 for r in ok]
-    tpot_ms = [(r.e2e_s - r.ttft_s) / (r.out_tokens - 1) * 1000 for r in ok if r.out_tokens > 1]
-    out_tok = sum(r.out_tokens for r in ok)
+    covered = [r for r in ok if r.out_tokens is not None]
+    complete = bool(ok) and len(covered) == len(ok)
+    tpot_ms = [
+        (r.e2e_s - r.ttft_s) * 1000 / (r.out_tokens - 1)
+        for r in covered if complete and r.out_tokens is not None and r.out_tokens > 1
+    ]
+    out_tok = sum(r.out_tokens for r in covered if r.out_tokens is not None)
+
+    def percentiles(values, points):
+        return {f"p{p}": round(pct(values, p), 2) if values else None for p in points}
+
     return {
         "concurrency": concurrency,
         "num_prompts": num_prompts,
@@ -115,11 +140,14 @@ def run(base_url: str, model: str, concurrency: int, num_prompts: int,
         "failed": len(results) - len(ok),
         "errors": sorted({r.error for r in results if not r.ok})[:5],
         "duration_s": round(wall, 3),
-        "output_throughput_tok_s": round(out_tok / wall, 2) if wall else 0.0,
-        "ttft_ms": {"p50": round(pct(ttft_ms, 50), 2), "p95": round(pct(ttft_ms, 95), 2),
-                    "p99": round(pct(ttft_ms, 99), 2),
-                    "mean": round(statistics.fmean(ttft_ms), 2) if ttft_ms else float("nan")},
-        "tpot_ms": {"p50": round(pct(tpot_ms, 50), 2), "p95": round(pct(tpot_ms, 95), 2)},
+        "text_chunks": sum(r.text_chunks for r in ok),
+        "usage_covered": len(covered),
+        "output_throughput_tok_s": round(out_tok / wall, 2) if complete and wall else None,
+        "ttft_ms": {
+            **percentiles(ttft_ms, [50, 95, 99]),
+            "mean": round(statistics.fmean(ttft_ms), 2) if ttft_ms else None,
+        },
+        "tpot_ms": percentiles(tpot_ms, [50, 95]),
     }
 
 
